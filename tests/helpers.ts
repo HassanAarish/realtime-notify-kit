@@ -14,7 +14,7 @@ export async function waitFor(check: () => unknown, timeoutMs = 2000): Promise<v
   let lastError: unknown;
   while (Date.now() - start < timeoutMs) {
     try {
-      if (check() !== false) return;
+      if ((await check()) !== false) return; // async checks too
     } catch (error) {
       lastError = error;
     }
