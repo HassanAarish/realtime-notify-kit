@@ -127,6 +127,67 @@ describe("NotificationClient", () => {
     expect(client.getState().hasMore).toBe(true);
   });
 
+  test("a page answer that arrives after a newer notification doesn't undo it", async () => {
+    // The server read the page and count (0), then a notification was sent, then the page answer arrived.
+    const socket = new FakeSocket();
+    let answer!: (value: unknown) => void;
+    socket.respond = () => new Promise((resolve) => (answer = resolve));
+    const { client } = makeClient(socket);
+    const fresh = notifications(1)[0]!;
+
+    socket.serverEmit("notification", { notification: fresh, unreadCount: 1 });
+    answer({ ok: true, notifications: [], hasMore: false, unreadCount: 0 });
+    await flush();
+    expect(client.getState().unreadCount).toBe(1);
+    expect(client.getState().notifications).toEqual([fresh]);
+  });
+
+  test("a page answer that arrives after another tab read a notification doesn't mark it unread again", async () => {
+    const socket = new FakeSocket();
+    const [n] = notifications(1);
+    socket.respond = () => ({ ok: true, notifications: [n], hasMore: false, unreadCount: 1 });
+    const { client } = makeClient(socket);
+    await flush();
+
+    let answer!: (value: unknown) => void;
+    socket.respond = () => new Promise((resolve) => (answer = resolve));
+    const refreshing = client.refresh();
+    socket.serverEmit("notifications:read", { ids: [n!.id], readAt: "2026-12-09T13:00:00.000Z", unreadCount: 0 });
+    answer({ ok: true, notifications: [n], hasMore: false, unreadCount: 1 }); // read before the other tab's change
+    await refreshing;
+    expect(client.getState().unreadCount).toBe(0);
+    expect(client.getState().notifications[0]!.readAt).toBe("2026-12-09T13:00:00.000Z");
+  });
+
+  test("a page answer still adds notifications it didn't have, even when it's older", async () => {
+    const socket = new FakeSocket();
+    let answer!: (value: unknown) => void;
+    socket.respond = () => new Promise((resolve) => (answer = resolve));
+    const { client } = makeClient(socket);
+    const [newest, ...older] = notifications(3);
+    socket.serverEmit("notification", { notification: newest, unreadCount: 3 });
+    answer({ ok: true, notifications: older, hasMore: false, unreadCount: 2 });
+    await flush();
+    expect(client.getState().notifications).toEqual([newest, ...older]);
+    expect(client.getState().unreadCount).toBe(3);
+  });
+
+  test("a mark-read answer that arrives after a newer notification doesn't undo its count", async () => {
+    const socket = new FakeSocket();
+    const page = notifications(2);
+    socket.respond = () => ({ ok: true, notifications: page, hasMore: false, unreadCount: 2 });
+    const { client } = makeClient(socket);
+    await flush();
+
+    let answer!: (value: unknown) => void;
+    socket.respond = () => new Promise((resolve) => (answer = resolve));
+    const marking = client.markRead(page[0]!.id);
+    socket.serverEmit("notification", { notification: notifications(1, 10)[0], unreadCount: 2 });
+    answer({ ok: true, unreadCount: 1 }); // counted before the new notification
+    await marking;
+    expect(client.getState().unreadCount).toBe(2);
+  });
+
   test("requests report timeout and offline errors instead of hanging", async () => {
     const socket = new FakeSocket();
     socket.respond = () => TIMEOUT;

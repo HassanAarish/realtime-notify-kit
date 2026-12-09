@@ -34,7 +34,10 @@ export class FakeSocket {
       emit: (event: string, payload: unknown, callback: (error: Error | null, response?: unknown) => void) => {
         this.sent.push({ event, payload });
         const response = this.respond(event, payload);
-        queueMicrotask(() => (response === TIMEOUT ? callback(new Error("operation has timed out")) : callback(null, response)));
+        // A promise lets a test hold the server's answer back, to replay races.
+        void Promise.resolve(response).then((value) =>
+          value === TIMEOUT ? callback(new Error("operation has timed out")) : callback(null, value),
+        );
       },
     };
   }

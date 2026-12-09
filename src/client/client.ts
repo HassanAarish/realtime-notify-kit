@@ -33,10 +33,17 @@ export interface NotificationClientOptions {
   timeoutMs?: number;
 }
 
-/** Newest first, without duplicates; `incoming` wins over `existing` for the same id. */
-function merge<Data>(existing: Notification<Data>[], incoming: Notification<Data>[]): Notification<Data>[] {
+/**
+ * Newest first, without duplicates. For the same id, `incoming` wins, unless `keepExisting`:
+ * then incoming only adds notifications that weren't there.
+ */
+function merge<Data>(
+  existing: Notification<Data>[],
+  incoming: Notification<Data>[],
+  keepExisting = false,
+): Notification<Data>[] {
   const byId = new Map(existing.map((n) => [n.id, n]));
-  for (const n of incoming) byId.set(n.id, n);
+  for (const n of incoming) if (!keepExisting || !byId.has(n.id)) byId.set(n.id, n);
   return [...byId.values()].sort((a, b) => (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
 }
 
@@ -62,6 +69,12 @@ export class NotificationClient<Data = unknown> {
   readonly #notificationListeners = new Set<(notification: Notification<Data>) => void>();
   readonly #socketHandlers: [string, (...args: never[]) => void][];
   #state: NotificationState<Data>;
+  /**
+   * Counts live updates (new notifications, read changes). A request's answer is read on the
+   * server before it's sent, so if live updates arrived while it was on its way, its count
+   * and read states are older than what the client already shows.
+   */
+  #liveUpdates = 0;
 
   constructor(socket: Socket, options: NotificationClientOptions = {}) {
     if (!socket) throw new TypeError("realtime-notify-kit: NotificationClient needs a socket.io-client socket.");
@@ -87,13 +100,17 @@ export class NotificationClient<Data = unknown> {
         this.#update({ status: error?.message === "unauthorized" ? "unauthorized" : "error" });
       }],
       [EVENTS.notification, (event: NotificationEvent<Data>) => {
+        this.#liveUpdates++;
         this.#update({
           notifications: merge(this.#state.notifications, [event.notification]),
           unreadCount: event.unreadCount,
         });
         for (const listener of this.#notificationListeners) listener(event.notification);
       }],
-      [EVENTS.read, (event: ReadEvent) => this.#applyRead(event.ids, event.readAt, event.unreadCount)],
+      [EVENTS.read, (event: ReadEvent) => {
+        this.#liveUpdates++;
+        this.#applyRead(event.ids, event.readAt, event.unreadCount);
+      }],
     ];
     for (const [event, handler] of this.#socketHandlers) socket.on(event, handler as never);
 
@@ -119,12 +136,13 @@ export class NotificationClient<Data = unknown> {
   refresh = async (): Promise<void> => {
     const response = await this.#list({ limit: this.#pageSize });
     if (!response) return;
-    const notifications = merge(this.#state.notifications, response.notifications);
+    const { stale } = response;
+    const notifications = merge(this.#state.notifications, response.notifications, stale);
     // Older pages loaded before a reconnect are kept, so their "has more" still applies.
     const keptOlder = notifications.length > response.notifications.length;
     this.#update({
       notifications,
-      unreadCount: response.unreadCount,
+      unreadCount: stale ? this.#state.unreadCount : response.unreadCount,
       hasMore: keptOlder ? this.#state.hasMore : response.hasMore,
     });
   };
@@ -136,8 +154,8 @@ export class NotificationClient<Data = unknown> {
     const response = await this.#list({ limit: this.#pageSize, before: oldest.id });
     if (!response) return;
     this.#update({
-      notifications: merge(this.#state.notifications, response.notifications),
-      unreadCount: response.unreadCount,
+      notifications: merge(this.#state.notifications, response.notifications, response.stale),
+      unreadCount: response.stale ? this.#state.unreadCount : response.unreadCount,
       hasMore: response.hasMore,
     });
   };
@@ -165,8 +183,11 @@ export class NotificationClient<Data = unknown> {
     this.#notificationListeners.clear();
   };
 
-  async #list(request: { limit: number; before?: string }): Promise<Extract<ListResponse<Data>, { ok: true }> | null> {
+  async #list(
+    request: { limit: number; before?: string },
+  ): Promise<(Extract<ListResponse<Data>, { ok: true }> & { stale: boolean }) | null> {
     this.#update({ loading: true });
+    const updatesBefore = this.#liveUpdates;
     const response = await this.#request<ListResponse<Data>>(EVENTS.list, request);
     this.#update({ loading: false });
     if (!response.ok) {
@@ -174,13 +195,16 @@ export class NotificationClient<Data = unknown> {
       return null;
     }
     this.#update({ error: null });
-    return response;
+    return { ...response, stale: this.#liveUpdates !== updatesBefore };
   }
 
   async #markRead(request: MarkReadRequest): Promise<void> {
+    const updatesBefore = this.#liveUpdates;
     const response = await this.#request<MarkReadResponse>(EVENTS.markRead, request);
-    if (response.ok) this.#update({ unreadCount: response.unreadCount, error: null });
-    else {
+    // A live update that came meanwhile already brought a newer count.
+    if (response.ok) {
+      this.#update({ error: null, ...(this.#liveUpdates === updatesBefore && { unreadCount: response.unreadCount }) });
+    } else {
       // The optimistic update may be wrong: reload what the server has.
       this.#update({ error: response.error });
       await this.refresh();
