@@ -1,0 +1,28 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-09
+
+First release.
+
+### Added
+
+- `Notifier` (server), on your Socket.IO server:
+  - `notify` saves a notification, then sends it to every connected tab and device of the user; `notifyMany` sends one to several users.
+  - `list`, `unreadCount`, `markRead` (which updates all the user's tabs), `deleteAll` and `isOnline`.
+  - Sockets must pass your `authenticate` function first; refused sockets only see `"unauthorized"`. Users only reach their own notifications.
+  - Its own namespace (`/notifications` by default), and checks on every browser request (malformed requests refused, page size capped, at most 500 ids per request).
+- `NotificationClient` (`realtime-notify-kit/client`), for any framework: the list (newest first, without duplicates), unread count, connection status and paging. It loads the newest page on every (re)connect, follows read changes from other tabs, and updates at once when marking read.
+- React hooks (`realtime-notify-kit/react`): `useNotifications` and `useOnNotification`.
+- Several servers through Socket.IO's Redis adapter, tested with two servers and a real Redis.
+- Stores: `MongoStore` (official driver or Mongoose, with `ensureIndexes` and an optional TTL) and `MemoryStore` (tests), plus the `NotificationStore` interface for any other database.
+- Notification ids that sort by creation time as plain strings, and always increase within a `Notifier`, even within one millisecond.
+- No dependencies of its own: `socket.io`, `socket.io-client` and `react` are optional peer dependencies. ES module build with type definitions for ES module and CommonJS projects; it can also be loaded with `require()` on Node.js 20.19+.
+
+[Unreleased]: https://github.com/HassanAarish/realtime-notify-kit/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/HassanAarish/realtime-notify-kit/releases/tag/v0.1.0

@@ -1,0 +1,120 @@
+{
+  "name": "realtime-notify-kit",
+  "version": "0.1.0",
+  "description": "Real-time notifications for Node.js and React with Socket.IO: authenticated sockets, delivery to every tab and device, offline users catch up on reconnect, read/unread state synced everywhere, and multi-server support through the Redis adapter.",
+  "type": "module",
+  "types": "./dist/index.d.cts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.js"
+      }
+    },
+    "./client": {
+      "import": {
+        "types": "./dist/client/index.d.ts",
+        "default": "./dist/client/index.js"
+      },
+      "require": {
+        "types": "./dist/client/index.d.cts",
+        "default": "./dist/client/index.js"
+      }
+    },
+    "./react": {
+      "import": {
+        "types": "./dist/react/index.d.ts",
+        "default": "./dist/react/index.js"
+      },
+      "require": {
+        "types": "./dist/react/index.d.cts",
+        "default": "./dist/react/index.js"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "CHANGELOG.md"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.19"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && node scripts/emit-cts-types.mjs",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build",
+    "test:integration": "vitest run tests/integration.test.ts",
+    "test:types": "npm run build && bash scripts/check-consumer-types.sh"
+  },
+  "keywords": [
+    "notifications",
+    "realtime",
+    "real-time",
+    "socket.io",
+    "websocket",
+    "push",
+    "react",
+    "react-hooks",
+    "redis",
+    "mongodb",
+    "unread",
+    "typescript"
+  ],
+  "author": "Aarish Jafri (https://aarishjafri-dev.vercel.app/)",
+  "license": "MIT",
+  "homepage": "https://github.com/HassanAarish/realtime-notify-kit#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HassanAarish/realtime-notify-kit.git"
+  },
+  "bugs": {
+    "url": "https://github.com/HassanAarish/realtime-notify-kit/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "peerDependencies": {
+    "react": ">=18",
+    "socket.io": ">=4.4",
+    "socket.io-client": ">=4.4"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    },
+    "socket.io": {
+      "optional": true
+    },
+    "socket.io-client": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@socket.io/redis-adapter": "^8.3.0",
+    "@testing-library/react": "^16.3.3",
+    "@types/express": "^5.0.6",
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "express": "^5.3.0",
+    "jsdom": "^31.0.1",
+    "jsonwebtoken": "^9.0.3",
+    "mongodb": "^7.10.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "redis": "^6.4.0",
+    "socket.io": "^4.8.4",
+    "socket.io-client": "^4.8.4",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

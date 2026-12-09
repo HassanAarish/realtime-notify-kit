@@ -1,0 +1,50 @@
+name: Bug report
+description: Something doesn't work as documented
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please search [existing issues](https://github.com/HassanAarish/realtime-notify-kit/issues) first.
+        **Never paste real tokens, secrets or user data.**
+        Security problems (for example, a way to read another user's notifications) go through [SECURITY.md](https://github.com/HassanAarish/realtime-notify-kit/blob/main/SECURITY.md), not here.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: code
+    attributes:
+      label: Code to reproduce
+      description: The smallest setup that shows the problem (the Notifier, the client or hook, and the calls).
+      render: ts
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Error output or client state
+      render: text
+  - type: dropdown
+    id: part
+    attributes:
+      label: Which part?
+      options: [Server (Notifier), Browser (NotificationClient), React (useNotifications), Store, Several servers (Redis adapter)]
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: realtime-notify-kit, socket.io, socket.io-client, React and Node.js
+      placeholder: "realtime-notify-kit 0.1.0, socket.io 4.8.4, socket.io-client 4.8.4, React 19.3, Node 22.12"
+    validations:
+      required: true

@@ -1,0 +1,167 @@
+import { describe, expect, test, vi } from "vitest";
+import { NotificationClient } from "../src/client/index.js";
+import { FakeSocket, TIMEOUT, flush, makeClient, notifications } from "./fake-socket.js";
+
+describe("NotificationClient", () => {
+  test("loads the first page when created on a connected socket", async () => {
+    const socket = new FakeSocket();
+    const page = notifications(3);
+    socket.respond = () => ({ ok: true, notifications: page, hasMore: true, unreadCount: 7 });
+    const { client } = makeClient(socket, { pageSize: 3 });
+    await flush();
+    expect(socket.sent).toEqual([{ event: "notifications:list", payload: { limit: 3 } }]);
+    expect(client.getState()).toMatchObject({ status: "connected", notifications: page, unreadCount: 7, hasMore: true, loading: false });
+  });
+
+  test("waits for the connection on a socket that isn't connected yet", async () => {
+    const socket = new FakeSocket();
+    socket.connected = false;
+    const { client } = makeClient(socket);
+    expect(client.getState().status).toBe("connecting");
+    expect(socket.sent).toEqual([]);
+    socket.connected = true;
+    socket.serverEmit("connect");
+    await flush();
+    expect(client.getState().status).toBe("connected");
+    expect(socket.sent).toHaveLength(1);
+  });
+
+  test("getState returns the same object until something changes", async () => {
+    const { client, socket } = makeClient();
+    await flush();
+    const before = client.getState();
+    expect(client.getState()).toBe(before);
+    socket.serverEmit("notification", { notification: notifications(1)[0], unreadCount: 1 });
+    expect(client.getState()).not.toBe(before);
+  });
+
+  test("a new notification goes first, once, and listeners hear about it", async () => {
+    const { client, socket } = makeClient();
+    await flush();
+    const onState = vi.fn();
+    const onNew = vi.fn();
+    client.subscribe(onState);
+    client.onNotification(onNew);
+    const [newer, older] = notifications(2);
+    socket.serverEmit("notification", { notification: older, unreadCount: 1 });
+    socket.serverEmit("notification", { notification: newer, unreadCount: 2 });
+    socket.serverEmit("notification", { notification: newer, unreadCount: 2 }); // delivered twice
+    expect(client.getState().notifications).toEqual([newer, older]);
+    expect(client.getState().unreadCount).toBe(2);
+    expect(onNew).toHaveBeenCalledTimes(3);
+    expect(onState).toHaveBeenCalled();
+  });
+
+  test("markRead updates at once, then takes the server's count", async () => {
+    const socket = new FakeSocket();
+    const page = notifications(3);
+    socket.respond = (event) =>
+      event === "notifications:list"
+        ? { ok: true, notifications: page, hasMore: false, unreadCount: 3 }
+        : { ok: true, unreadCount: 1 };
+    const { client } = makeClient(socket);
+    await flush();
+
+    const done = client.markRead([page[0]!.id, page[1]!.id]);
+    expect(client.getState().unreadCount).toBe(1); // before the server answers
+    expect(client.getState().notifications.filter((n) => n.readAt !== null)).toHaveLength(2);
+    await done;
+    expect(socket.sent.at(-1)).toEqual({ event: "notifications:mark-read", payload: { ids: [page[0]!.id, page[1]!.id] } });
+  });
+
+  test("markRead skips ids that are already read or unknown", async () => {
+    const { client, socket } = makeClient();
+    await flush();
+    await client.markRead("not-loaded");
+    expect(socket.sent.filter((s) => s.event === "notifications:mark-read")).toEqual([]);
+  });
+
+  test("if marking read fails, it reloads what the server has", async () => {
+    const socket = new FakeSocket();
+    const page = notifications(2);
+    socket.respond = (event) =>
+      event === "notifications:list"
+        ? { ok: true, notifications: page, hasMore: false, unreadCount: 2 }
+        : { ok: false, error: "server-error" };
+    const { client } = makeClient(socket);
+    await flush();
+    await client.markAllRead();
+    expect(client.getState().unreadCount).toBe(2); // back to the server's count
+    expect(socket.sent.map((s) => s.event)).toEqual(["notifications:list", "notifications:mark-read", "notifications:list"]);
+  });
+
+  test("a read event from another tab updates the list and count", async () => {
+    const socket = new FakeSocket();
+    const page = notifications(3);
+    socket.respond = () => ({ ok: true, notifications: page, hasMore: false, unreadCount: 3 });
+    const { client } = makeClient(socket);
+    await flush();
+    socket.serverEmit("notifications:read", { ids: [page[2]!.id], readAt: "2026-12-09T13:00:00.000Z", unreadCount: 2 });
+    expect(client.getState().notifications[2]!.readAt).toBe("2026-12-09T13:00:00.000Z");
+    socket.serverEmit("notifications:read", { ids: "all", readAt: "2026-12-09T13:01:00.000Z", unreadCount: 0 });
+    expect(client.getState().notifications.map((n) => n.readAt)).toEqual([
+      "2026-12-09T13:01:00.000Z",
+      "2026-12-09T13:01:00.000Z",
+      "2026-12-09T13:00:00.000Z",
+    ]);
+  });
+
+  test("a reconnect merges the newest page with what's loaded, keeping older pages", async () => {
+    const socket = new FakeSocket();
+    const all = notifications(30); // newest first
+    socket.respond = (_event, payload) => {
+      const { before } = payload as { before?: string };
+      const start = before ? all.findIndex((n) => n.id === before) + 1 : 0;
+      return { ok: true, notifications: all.slice(start, start + 10), hasMore: start + 10 < all.length, unreadCount: 30 };
+    };
+    const { client } = makeClient(socket, { pageSize: 10 });
+    await flush();
+    await client.loadMore();
+    expect(client.getState().notifications).toHaveLength(20);
+
+    socket.serverEmit("disconnect");
+    expect(client.getState().status).toBe("disconnected");
+    socket.serverEmit("connect");
+    await flush();
+    expect(client.getState().notifications).toHaveLength(20);
+    expect(client.getState().hasMore).toBe(true);
+  });
+
+  test("requests report timeout and offline errors instead of hanging", async () => {
+    const socket = new FakeSocket();
+    socket.respond = () => TIMEOUT;
+    const { client } = makeClient(socket);
+    await flush();
+    expect(client.getState()).toMatchObject({ error: "timeout", loading: false });
+
+    socket.connected = false;
+    await client.refresh();
+    expect(client.getState().error).toBe("offline");
+  });
+
+  test("connection errors set the status", () => {
+    const { client, socket } = makeClient();
+    socket.serverEmit("connect_error", new Error("unauthorized"));
+    expect(client.getState().status).toBe("unauthorized");
+    socket.serverEmit("connect_error", new Error("xhr poll error"));
+    expect(client.getState().status).toBe("error");
+  });
+
+  test("unsubscribing and destroy stop all updates and socket listeners", async () => {
+    const { client, socket } = makeClient();
+    await flush();
+    const listener = vi.fn();
+    const stop = client.subscribe(listener);
+    stop();
+    socket.serverEmit("notification", { notification: notifications(1)[0], unreadCount: 1 });
+    expect(listener).not.toHaveBeenCalled();
+
+    expect(socket.listenerCount()).toBe(5);
+    client.destroy();
+    expect(socket.listenerCount()).toBe(0);
+  });
+
+  test("needs a socket", () => {
+    expect(() => new NotificationClient(undefined as never)).toThrow(/needs a socket.io-client socket/);
+  });
+});
