@@ -57,6 +57,7 @@ for mode in "commonjs:nodenext:nodenext" "module:nodenext:nodenext" "module:bund
 done
 
 npm pkg set type=commonjs >/dev/null
+node -e 'require(require("path").resolve("node_modules/realtime-notify-kit")); console.log("✓ main works (tools that ignore exports)")'
 node -e 'const { Notifier } = require("realtime-notify-kit"); const { NotificationClient } = require("realtime-notify-kit/client"); if (typeof Notifier !== "function" || typeof NotificationClient !== "function") process.exit(1); console.log("✓ require() works")'
 node --input-type=module -e 'const { Notifier } = await import("realtime-notify-kit"); const { NotificationClient } = await import("realtime-notify-kit/client"); const { useNotifications } = await import("realtime-notify-kit/react"); if (typeof Notifier !== "function" || typeof NotificationClient !== "function" || typeof useNotifications !== "function") process.exit(1); console.log("✓ import works")'
 exit $status
