@@ -1,6 +1,6 @@
 {
   "name": "realtime-notify-kit",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Real-time notifications for Node.js and React with Socket.IO: authenticated sockets, delivery to every tab and device, offline users catch up on reconnect, read/unread state synced everywhere, and multi-server support through the Redis adapter.",
   "type": "module",
   "main": "./dist/index.js",
