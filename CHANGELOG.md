@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-15
+
 ### Fixed
 
 - After a reconnect, notifications could go missing for good: when more arrived while offline than fit in one page, the ones between the new page and the older loaded ones were never loaded, and `hasMore` turned false. The client now drops the older ones in that case, so `loadMore()` loads everything in order.
@@ -44,6 +46,7 @@ First release.
 - Notification ids that sort by creation time as plain strings, and always increase within a `Notifier`, even within one millisecond.
 - No dependencies of its own: `socket.io`, `socket.io-client` and `react` are optional peer dependencies. ES module build with type definitions for ES module and CommonJS projects; it can also be loaded with `require()` on Node.js 20.19+.
 
-[Unreleased]: https://github.com/HassanAarish/realtime-notify-kit/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/HassanAarish/realtime-notify-kit/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/HassanAarish/realtime-notify-kit/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/HassanAarish/realtime-notify-kit/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/HassanAarish/realtime-notify-kit/releases/tag/v0.1.0
