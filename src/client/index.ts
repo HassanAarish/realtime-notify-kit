@@ -6,4 +6,4 @@ export {
   type NotificationState,
   type ConnectionStatus,
 } from "./client.js";
-export { EVENTS, type Notification, type NotificationEvent, type ReadEvent } from "../types.js";
+export { EVENTS, type Notification, type NotificationEvent, type ReadEvent, type DeletedEvent } from "../types.js";

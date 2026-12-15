@@ -69,10 +69,34 @@ describe("NotificationClient", () => {
     expect(socket.sent.at(-1)).toEqual({ event: "notifications:mark-read", payload: { ids: [page[0]!.id, page[1]!.id] } });
   });
 
-  test("markRead skips ids that are already read or unknown", async () => {
+  test("markRead sends ids that aren't loaded too, counting only loaded unread ones at once", async () => {
+    const socket = new FakeSocket();
+    const page = notifications(2);
+    socket.respond = (event) =>
+      event === "notifications:list"
+        ? { ok: true, notifications: page, hasMore: true, unreadCount: 10 }
+        : { ok: true, unreadCount: 7 };
+    const { client } = makeClient(socket);
+    await flush();
+
+    const done = client.markRead([page[0]!.id, "older-not-loaded", "another-not-loaded", page[0]!.id]);
+    expect(client.getState().unreadCount).toBe(9); // only the loaded unread one, once
+    expect(client.getState().notifications[0]!.readAt).not.toBeNull();
+    await done;
+    expect(socket.sent.at(-1)).toEqual({
+      event: "notifications:mark-read",
+      payload: { ids: [page[0]!.id, "older-not-loaded", "another-not-loaded"] },
+    });
+    expect(client.getState().unreadCount).toBe(7); // the server's count
+
+    await client.markRead("only-not-loaded");
+    expect(socket.sent.at(-1)).toEqual({ event: "notifications:mark-read", payload: { ids: ["only-not-loaded"] } });
+  });
+
+  test("markRead with no ids sends nothing", async () => {
     const { client, socket } = makeClient();
     await flush();
-    await client.markRead("not-loaded");
+    await client.markRead([]);
     expect(socket.sent.filter((s) => s.event === "notifications:mark-read")).toEqual([]);
   });
 
@@ -193,6 +217,113 @@ describe("NotificationClient", () => {
     expect(client.getState().notifications[0]).toEqual(live);
     expect(client.getState().notifications.map((n) => n.type)).toEqual([live, ...notifications(5, 25)].map((n) => n.type));
     expect(client.getState().hasMore).toBe(true);
+  });
+
+  test("loading stays true until every page request has answered", async () => {
+    const socket = new FakeSocket();
+    const answers: ((value: unknown) => void)[] = [];
+    socket.respond = () => new Promise((resolve) => answers.push(resolve));
+    const { client } = makeClient(socket); // the first refresh
+    const second = client.refresh();
+    expect(client.getState().loading).toBe(true);
+    answers[0]!({ ok: true, notifications: [], hasMore: false, unreadCount: 0 });
+    await flush();
+    expect(client.getState().loading).toBe(true); // the second is still on its way
+    answers[1]!({ ok: true, notifications: [], hasMore: false, unreadCount: 0 });
+    await second;
+    expect(client.getState().loading).toBe(false);
+  });
+
+  test("loadMore called again while loading doesn't load the same page twice", async () => {
+    const socket = new FakeSocket();
+    pagingServer(socket, { current: notifications(30) });
+    const { client } = makeClient(socket, { pageSize: 10 });
+    await flush();
+
+    const first = client.loadMore();
+    const second = client.loadMore();
+    expect(second).toBe(first);
+    await second;
+    expect(socket.sent.filter((s) => (s.payload as { before?: string }).before !== undefined)).toHaveLength(1);
+    expect(client.getState().notifications).toHaveLength(20);
+
+    await client.loadMore(); // the next page, once the first is in
+    expect(client.getState().notifications).toHaveLength(30);
+  });
+
+  test("loadMore during a refresh waits for it, then continues from what it leaves", async () => {
+    const socket = new FakeSocket();
+    const all = { current: notifications(30) };
+    pagingServer(socket, all);
+    const { client } = makeClient(socket, { pageSize: 10 });
+    await flush();
+    await client.loadMore(); // ids 29 … 10
+
+    socket.serverEmit("disconnect");
+    all.current = notifications(45); // 15 more while offline: the refresh will drop 29 … 10
+    const respond = socket.respond;
+    let answer!: () => void;
+    socket.respond = (event, payload) => new Promise((resolve) => (answer = () => resolve(respond(event, payload))));
+    socket.serverEmit("connect");
+    const sent = socket.sent.length;
+    const loadingMore = client.loadMore();
+    await flush();
+    expect(socket.sent).toHaveLength(sent); // no page request before the refresh is in
+    expect(client.getState().loading).toBe(true);
+
+    socket.respond = respond;
+    answer();
+    await loadingMore;
+    expect(client.getState().notifications.map((n) => n.type)).toEqual(notifications(20, 25).map((n) => n.type));
+    expect(client.getState()).toMatchObject({ hasMore: true, loading: false });
+  });
+
+  test("a loadMore answer is dropped when a refresh meanwhile dropped the page it continues from", async () => {
+    const socket = new FakeSocket();
+    const all = { current: notifications(30) };
+    pagingServer(socket, all);
+    const { client } = makeClient(socket, { pageSize: 10 });
+    await flush(); // ids 29 … 20
+
+    const respond = socket.respond;
+    const held: (() => void)[] = [];
+    socket.respond = (event, payload) => new Promise((resolve) => held.push(() => resolve(respond(event, payload))));
+    const loadingMore = client.loadMore(); // asks for 19 … 10
+    socket.serverEmit("disconnect");
+    all.current = notifications(45);
+    socket.serverEmit("connect"); // refreshes: 44 … 35, more than a page above what's shown
+    held[1]!();
+    await flush();
+    held[0]!();
+    await loadingMore;
+    expect(client.getState().notifications.map((n) => n.type)).toEqual(notifications(10, 35).map((n) => n.type));
+    expect(client.getState().hasMore).toBe(true);
+
+    socket.respond = respond;
+    while (client.getState().hasMore) await client.loadMore();
+    expect(client.getState().notifications.map((n) => n.type)).toEqual(all.current.map((n) => n.type));
+  });
+
+  test("a deleted event empties the list, and a page answer read before it doesn't bring them back", async () => {
+    const socket = new FakeSocket();
+    const page = notifications(3);
+    socket.respond = () => ({ ok: true, notifications: page, hasMore: true, unreadCount: 5 });
+    const { client } = makeClient(socket);
+    await flush();
+    expect(client.getState().notifications).toHaveLength(3);
+
+    let answer!: (value: unknown) => void;
+    socket.respond = () => new Promise((resolve) => (answer = resolve));
+    const refreshing = client.refresh();
+    socket.serverEmit("notifications:deleted", { ids: "all", unreadCount: 0 });
+    expect(client.getState()).toMatchObject({ notifications: [], unreadCount: 0, hasMore: false });
+    answer({ ok: true, notifications: page, hasMore: true, unreadCount: 5 }); // read before the deletion
+    await refreshing;
+    expect(client.getState()).toMatchObject({ notifications: [], unreadCount: 0, hasMore: false, loading: false });
+
+    const fresh = notifications(1, 10)[0]!;
+    socket.serverEmit("notification", { notification: fresh, unreadCount: 1 });
+    expect(client.getState()).toMatchObject({ notifications: [fresh], unreadCount: 1 });
   });
 
   test("a page answer that arrives after a newer notification doesn't undo it", async () => {
@@ -341,7 +472,7 @@ describe("NotificationClient", () => {
     socket.serverEmit("notification", { notification: notifications(1)[0], unreadCount: 1 });
     expect(listener).not.toHaveBeenCalled();
 
-    expect(socket.listenerCount()).toBe(5);
+    expect(socket.listenerCount()).toBe(6);
     client.destroy();
     expect(socket.listenerCount()).toBe(0);
   });

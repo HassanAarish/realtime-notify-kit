@@ -2,6 +2,7 @@ import type { Namespace, Server, Socket } from "socket.io";
 import type { NotificationStore } from "../stores/store.js";
 import {
   EVENTS,
+  type DeletedEvent,
   type ListOptions,
   type ListResponse,
   type MarkReadResponse,
@@ -58,6 +59,44 @@ export class AuthUnavailableError extends Error {
   constructor(message = "authentication is unavailable", options?: { cause?: unknown }) {
     super(message, options);
     this.name = "AuthUnavailableError";
+  }
+}
+
+/** A user `notifyMany` couldn't notify, and why. */
+export interface NotifyManyFailure {
+  userId: string;
+  error: unknown;
+}
+
+/**
+ * Thrown by `notifyMany` when some users couldn't be notified. The others were notified as
+ * usual: `notifications` has their copies, and `failures` says who failed and why, so you
+ * can retry just those users. `errors` (from `AggregateError`) has the same errors.
+ *
+ * ```ts
+ * try {
+ *   await notifier.notifyMany(userIds, input);
+ * } catch (error) {
+ *   if (!(error instanceof NotifyManyError)) throw error;
+ *   await notifier.notifyMany(error.failures.map((f) => f.userId), input); // retry the rest
+ * }
+ * ```
+ */
+export class NotifyManyError<Data = unknown> extends AggregateError {
+  /** The notifications that were saved and sent, one per user who got one. */
+  readonly notifications: Notification<Data>[];
+  /** The users who didn't get one, each with the error. */
+  readonly failures: NotifyManyFailure[];
+
+  constructor(notifications: Notification<Data>[], failures: NotifyManyFailure[]) {
+    const total = notifications.length + failures.length;
+    super(
+      failures.map((f) => f.error),
+      `realtime-notify-kit: notifyMany failed for ${failures.length} of ${total} users.`,
+    );
+    this.name = "NotifyManyError";
+    this.notifications = notifications;
+    this.failures = failures;
   }
 }
 
@@ -140,9 +179,7 @@ export class Notifier {
    */
   async notify<Data = unknown>(userId: string, input: NotificationInput<Data>): Promise<Notification<Data>> {
     checkUserId(userId);
-    if (!input || typeof input.type !== "string" || input.type === "") {
-      throw new TypeError('realtime-notify-kit: a notification needs a type, e.g. { type: "order.shipped" }.');
-    }
+    checkInput(input);
     const now = this.#now(); // one reading, so the id and createdAt agree
     const notification: Notification<Data> = {
       id: this.#newId(now),
@@ -163,9 +200,28 @@ export class Notifier {
     });
   }
 
-  /** Sends the same notification to several users. Each gets their own copy. */
+  /**
+   * Sends the same notification to several users. Each gets their own copy. Returns the
+   * copies, one per user (duplicates in `userIds` are notified once).
+   *
+   * If some users can't be notified (e.g. the store fails for them), the others still are,
+   * and it throws a `NotifyManyError` with the copies that were sent and the users that
+   * failed, so you can retry only those. An invalid `userIds` entry or input throws a
+   * `TypeError` before anyone is notified.
+   */
   async notifyMany<Data = unknown>(userIds: readonly string[], input: NotificationInput<Data>): Promise<Notification<Data>[]> {
-    return Promise.all([...new Set(userIds)].map((userId) => this.notify(userId, input)));
+    const users = [...new Set(userIds)];
+    users.forEach(checkUserId);
+    checkInput(input);
+    const results = await Promise.allSettled(users.map((userId) => this.notify(userId, input)));
+    const notifications: Notification<Data>[] = [];
+    const failures: NotifyManyFailure[] = [];
+    results.forEach((result, i) => {
+      if (result.status === "fulfilled") notifications.push(result.value);
+      else failures.push({ userId: users[i]!, error: result.reason });
+    });
+    if (failures.length > 0) throw new NotifyManyError(notifications, failures);
+    return notifications;
   }
 
   /** A page of the user's notifications, newest first. */
@@ -202,10 +258,17 @@ export class Notifier {
     });
   }
 
-  /** Deletes all of a user's notifications, for example when their account is deleted. */
+  /**
+   * Deletes all of a user's notifications, for example when their account is deleted, and
+   * tells all the user's tabs and devices, so their lists empty too.
+   */
   async deleteAll(userId: string): Promise<void> {
     checkUserId(userId);
-    await this.#store.deleteAll(userId);
+    return this.#forUser(userId, async () => {
+      await this.#store.deleteAll(userId);
+      const event: DeletedEvent = { ids: "all", unreadCount: 0 };
+      this.#namespace.to(roomFor(userId)).emit(EVENTS.deleted, event);
+    });
   }
 
   /** Whether the user has at least one connected tab or device, on any server. */
@@ -215,7 +278,7 @@ export class Notifier {
   }
 
   /**
-   * Runs one change of a user's notifications (notify, markRead) after the previous one
+   * Runs one change of a user's notifications (notify, markRead, deleteAll) after the previous one
    * finished. Each change saves, counts, then emits; if two ran at once, a client could get
    * them out of order, e.g. a notification shown as unread after "all read" already covered it.
    * Ordering holds per server: changes for one user on two servers at the same moment can
@@ -296,5 +359,11 @@ function parseMarkReadRequest(request: unknown): string[] | "all" | null {
 function checkUserId(userId: string): void {
   if (typeof userId !== "string" || userId === "") {
     throw new TypeError("realtime-notify-kit: userId must be a non-empty string, e.g. String(user._id).");
+  }
+}
+
+function checkInput(input: NotificationInput<unknown>): void {
+  if (!input || typeof input.type !== "string" || input.type === "") {
+    throw new TypeError('realtime-notify-kit: a notification needs a type, e.g. { type: "order.shipped" }.');
   }
 }
