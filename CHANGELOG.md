@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- `loading` turned false while another page request was still on its way, so `loadMore()` could load the same page twice. It now stays true until every page request has answered. Calling `loadMore()` while it's loading returns the same promise; during a refresh, it waits for the refresh, and an older page that would no longer join up with the list after a reconnect is dropped instead of leaving a gap.
+- `markRead(ids)` in `NotificationClient` silently ignored ids that weren't loaded. They're now sent to the server too; the count updates at once for loaded unread ones, and with the server's answer for the rest.
+- `notifyMany` rejected at the first failure while the other users were still notified, without saying who got the notification. It now notifies everyone it can, and if some fail, throws a `NotifyManyError` with the sent notifications and the users that failed. An invalid user id or input throws a `TypeError` before anyone is notified.
+- `deleteAll` left the user's open tabs showing the deleted notifications. It now tells them (see `notifications:deleted` below).
+
+### Added
+
+- `notifications:deleted` event (`EVENTS.deleted`, payload type `DeletedEvent`), sent by `deleteAll` to all the user's tabs and devices, in order with their other updates. `NotificationClient` empties the list and the count. Clients that don't know the event ignore it.
+- `NotifyManyError` (an `AggregateError`) with `notifications` and `failures` (`NotifyManyFailure`: `{ userId, error }`), so you can retry just the users that failed.
+
 ## [0.2.0] - 2026-12-15
 
 ### Fixed

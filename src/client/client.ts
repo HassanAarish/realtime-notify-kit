@@ -1,6 +1,7 @@
 import type { Socket } from "socket.io-client";
 import {
   EVENTS,
+  type DeletedEvent,
   type ListResponse,
   type MarkReadRequest,
   type MarkReadResponse,
@@ -20,7 +21,7 @@ export interface NotificationState<Data = unknown> {
   unreadCount: number;
   /** Whether `loadMore()` can load older notifications. */
   hasMore: boolean;
-  /** Whether a page is loading. */
+  /** Whether a page is loading (by `refresh()`, `loadMore()` or a reconnect). */
   loading: boolean;
   /** The last request error, e.g. "timeout" or "server-error", or `null`. */
   error: string | null;
@@ -80,6 +81,14 @@ export class NotificationClient<Data = unknown> {
    * and read states are older than what the client already shows.
    */
   #liveUpdates = 0;
+  /** Counts deletions: a request's answer read before one would bring deleted notifications back. */
+  #deletions = 0;
+  /** Page requests on their way, for `loading`. */
+  #listsInFlight = 0;
+  /** The latest refresh on its way, which loadMore waits for. */
+  #refreshing: Promise<void> | null = null;
+  /** The loadMore on its way, so a second call doesn't load the same page again. */
+  #loadingMore: Promise<void> | null = null;
   /** Reconnect attempts after the server refused the connection, for the backoff. */
   #retries = 0;
   #retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -125,6 +134,11 @@ export class NotificationClient<Data = unknown> {
         this.#liveUpdates++;
         this.#applyRead(event.ids, event.readAt, event.unreadCount);
       }],
+      [EVENTS.deleted, (event: DeletedEvent) => {
+        this.#liveUpdates++;
+        this.#deletions++;
+        this.#update({ notifications: [], unreadCount: event.unreadCount, hasMore: false });
+      }],
     ];
     for (const [event, handler] of this.#socketHandlers) socket.on(event, handler as never);
 
@@ -147,7 +161,57 @@ export class NotificationClient<Data = unknown> {
   };
 
   /** Loads the newest page again and merges it in. Runs automatically on every (re)connect. */
-  refresh = async (): Promise<void> => {
+  refresh = (): Promise<void> => {
+    const refreshing = this.#refresh();
+    this.#refreshing = refreshing;
+    const done = () => {
+      if (this.#refreshing === refreshing) this.#refreshing = null;
+    };
+    refreshing.then(done, done);
+    return refreshing;
+  };
+
+  /**
+   * Loads the next page of older notifications. While one is loading, calling it again returns
+   * the same promise instead of loading the page twice. A refresh on its way is waited for first.
+   */
+  loadMore = (): Promise<void> => {
+    this.#loadingMore ??= this.#loadMore().finally(() => {
+      this.#loadingMore = null;
+    });
+    return this.#loadingMore;
+  };
+
+  /**
+   * Marks notifications as read, including ones not loaded yet. Loaded ones update at once,
+   * with the count; the server then confirms the count.
+   */
+  markRead = async (ids: string | readonly string[]): Promise<void> => {
+    const list = [...new Set(typeof ids === "string" ? [ids] : ids)];
+    if (list.length === 0) return;
+    const unread = new Set(this.#state.notifications.filter((n) => n.readAt === null).map((n) => n.id));
+    const changing = list.filter((id) => unread.has(id));
+    if (changing.length > 0) {
+      this.#applyRead(changing, new Date().toISOString(), Math.max(0, this.#state.unreadCount - changing.length));
+    }
+    await this.#markRead({ ids: list });
+  };
+
+  /** Marks every notification as read, including ones not loaded yet. */
+  markAllRead = async (): Promise<void> => {
+    this.#applyRead("all", new Date().toISOString(), 0);
+    await this.#markRead({ all: true });
+  };
+
+  /** Stops listening to the socket. Doesn't disconnect it: you created it, so you close it. */
+  destroy = (): void => {
+    clearTimeout(this.#retryTimer);
+    for (const [event, handler] of this.#socketHandlers) this.#socket.off(event, handler as never);
+    this.#listeners.clear();
+    this.#notificationListeners.clear();
+  };
+
+  async #refresh(): Promise<void> {
     // The newest notification already shown. Live ones that arrive during the request are newer.
     const newestKnown = this.#state.notifications[0]?.id;
     const response = await this.#list({ limit: this.#pageSize });
@@ -168,57 +232,47 @@ export class NotificationClient<Data = unknown> {
       unreadCount: stale ? this.#state.unreadCount : response.unreadCount,
       hasMore: gap || (keptOlder ? this.#state.hasMore : response.hasMore),
     });
-  };
+  }
 
-  /** Loads the next page of older notifications. */
-  loadMore = async (): Promise<void> => {
+  async #loadMore(): Promise<void> {
+    // A refresh can drop the older notifications (see #refresh): continue from what it leaves.
+    if (this.#refreshing) await this.#refreshing;
     const oldest = this.#state.notifications.at(-1);
-    if (!this.#state.hasMore || this.#state.loading || !oldest) return;
+    if (!this.#state.hasMore || !oldest) return;
     const response = await this.#list({ limit: this.#pageSize, before: oldest.id });
     if (!response) return;
+    // A refresh that started meanwhile dropped the notification this page continues from:
+    // adding the page would leave a gap above it.
+    if (!this.#state.notifications.some((n) => n.id === oldest.id)) return;
     this.#update({
       notifications: merge(this.#state.notifications, response.notifications, response.stale),
       unreadCount: response.stale ? this.#state.unreadCount : response.unreadCount,
       hasMore: response.hasMore,
     });
-  };
-
-  /** Marks notifications as read. The UI updates at once; the server then confirms the count. */
-  markRead = async (ids: string | readonly string[]): Promise<void> => {
-    const list = typeof ids === "string" ? [ids] : [...ids];
-    const unread = new Set(this.#state.notifications.filter((n) => n.readAt === null).map((n) => n.id));
-    const changing = list.filter((id) => unread.has(id));
-    if (changing.length === 0) return;
-    this.#applyRead(changing, new Date().toISOString(), Math.max(0, this.#state.unreadCount - changing.length));
-    await this.#markRead({ ids: changing });
-  };
-
-  /** Marks every notification as read, including ones not loaded yet. */
-  markAllRead = async (): Promise<void> => {
-    this.#applyRead("all", new Date().toISOString(), 0);
-    await this.#markRead({ all: true });
-  };
-
-  /** Stops listening to the socket. Doesn't disconnect it: you created it, so you close it. */
-  destroy = (): void => {
-    clearTimeout(this.#retryTimer);
-    for (const [event, handler] of this.#socketHandlers) this.#socket.off(event, handler as never);
-    this.#listeners.clear();
-    this.#notificationListeners.clear();
-  };
+  }
 
   async #list(
     request: { limit: number; before?: string },
   ): Promise<(Extract<ListResponse<Data>, { ok: true }> & { stale: boolean }) | null> {
+    this.#listsInFlight++;
     this.#update({ loading: true });
     const updatesBefore = this.#liveUpdates;
-    const response = await this.#request<ListResponse<Data>>(EVENTS.list, request);
-    this.#update({ loading: false });
+    const deletionsBefore = this.#deletions;
+    let response: ListResponse<Data>;
+    try {
+      response = await this.#request<ListResponse<Data>>(EVENTS.list, request);
+    } finally {
+      this.#listsInFlight--;
+      // Another page request may still be on its way.
+      this.#update({ loading: this.#listsInFlight > 0 });
+    }
     if (!response.ok) {
       this.#update({ error: response.error });
       return null;
     }
     this.#update({ error: null });
+    // Read before the user's notifications were deleted: they're gone now.
+    if (this.#deletions !== deletionsBefore) return null;
     return { ...response, stale: this.#liveUpdates !== updatesBefore };
   }
 

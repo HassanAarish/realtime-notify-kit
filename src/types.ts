@@ -51,6 +51,8 @@ export const EVENTS = {
   notification: "notification",
   /** Server → client: notifications were read (in this or another tab), with `{ ids, readAt, unreadCount }`. */
   read: "notifications:read",
+  /** Server → client: notifications were deleted, with `{ ids, unreadCount }`. */
+  deleted: "notifications:deleted",
   /** Client → server, with an acknowledgement: list a page of notifications. */
   list: "notifications:list",
   /** Client → server, with an acknowledgement: mark notifications as read. */
@@ -67,6 +69,12 @@ export interface NotificationEvent<Data = unknown> {
 export interface ReadEvent {
   ids: string[] | "all";
   readAt: string;
+  unreadCount: number;
+}
+
+/** The payload of the `notifications:deleted` event. `"all"`: every notification of the user was deleted. */
+export interface DeletedEvent {
+  ids: "all";
   unreadCount: number;
 }
 

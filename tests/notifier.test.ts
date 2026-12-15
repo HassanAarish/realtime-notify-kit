@@ -4,6 +4,7 @@ import {
   EVENTS,
   MemoryStore,
   Notifier,
+  NotifyManyError,
   type ListResponse,
   type MarkReadResponse,
   type NotificationStore,
@@ -134,6 +135,41 @@ describe("live delivery", () => {
     const sent = await server.notifier.notifyMany(["alice", "bob", "alice"], { type: "maintenance" });
     expect(sent.map((n) => n.userId)).toEqual(["alice", "bob"]);
     expect(await server.notifier.unreadCount("alice")).toBe(1);
+  });
+
+  test("notifyMany notifies the others when some fail, and says who failed", async () => {
+    const store = new MemoryStore();
+    server = await startServer({ store });
+    const add = store.add.bind(store);
+    const insertFailed = new Error("insert failed");
+    store.add = async (notification) => {
+      if (notification.userId === "bob") throw insertFailed;
+      return add(notification);
+    };
+
+    const error = await server.notifier.notifyMany(["alice", "bob", "carol"], { type: "maintenance" }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(NotifyManyError);
+    expect(error).toBeInstanceOf(AggregateError);
+    const failed = error as NotifyManyError;
+    expect(failed.message).toMatch(/failed for 1 of 3 users/);
+    expect(failed.notifications.map((n) => n.userId)).toEqual(["alice", "carol"]);
+    expect(failed.failures).toEqual([{ userId: "bob", error: insertFailed }]);
+    expect(failed.errors).toEqual([insertFailed]);
+    expect(await server.notifier.unreadCount("alice")).toBe(1);
+    expect(await server.notifier.unreadCount("carol")).toBe(1);
+
+    // Retry only the ones that failed.
+    store.add = add;
+    const retried = await server.notifier.notifyMany(failed.failures.map((f) => f.userId), { type: "maintenance" });
+    expect(retried.map((n) => n.userId)).toEqual(["bob"]);
+    expect(await server.notifier.unreadCount("alice")).toBe(1);
+  });
+
+  test("notifyMany with an invalid user id or input notifies no one", async () => {
+    server = await startServer();
+    await expect(server.notifier.notifyMany(["alice", ""], { type: "a" })).rejects.toThrow(TypeError);
+    await expect(server.notifier.notifyMany(["alice"], { type: "" })).rejects.toThrow(/needs a type/);
+    expect(await server.notifier.unreadCount("alice")).toBe(0);
   });
 });
 
@@ -347,6 +383,40 @@ describe("bad requests and failures", () => {
     await server.notifier.notify("alice", { type: "a" });
     await server.notifier.deleteAll("alice");
     expect(await server.notifier.list("alice")).toEqual({ notifications: [], hasMore: false });
+  });
+
+  test("deleteAll empties every open tab of the user, and only theirs", async () => {
+    server = await startServer();
+    const tabs = [server.client("token-alice"), server.client("token-alice")];
+    const bob = server.client("token-bob");
+    await waitFor(() => [...tabs, bob].every((tab) => tab.getState().status === "connected"));
+    await server.notifier.notify("alice", { type: "a" });
+    await server.notifier.notify("bob", { type: "b" });
+    await waitFor(() => tabs.every((tab) => tab.getState().unreadCount === 1) && bob.getState().unreadCount === 1);
+
+    await server.notifier.deleteAll("alice");
+    for (const tab of tabs) {
+      await waitFor(() => expect(tab.getState()).toMatchObject({ notifications: [], unreadCount: 0, hasMore: false }));
+    }
+    await sleep(50);
+    expect(bob.getState().notifications).toHaveLength(1);
+    expect(bob.getState().unreadCount).toBe(1);
+  });
+
+  test("a notify right after deleteAll isn't wiped out by the deletion", async () => {
+    server = await startServer();
+    const tab = server.client("token-alice");
+    await waitFor(() => tab.getState().status === "connected");
+    await server.notifier.notify("alice", { type: "old" });
+    await waitFor(() => tab.getState().notifications.length === 1);
+
+    const deleting = server.notifier.deleteAll("alice");
+    const notifying = server.notifier.notify("alice", { type: "new" });
+    await Promise.all([deleting, notifying]);
+    await waitFor(() => expect(tab.getState().notifications.map((n) => n.type)).toEqual(["new"]));
+    await sleep(50); // any late event would have arrived by now
+    expect(tab.getState().notifications.map((n) => n.type)).toEqual(["new"]);
+    expect(tab.getState().unreadCount).toBe(1);
   });
 
   test("required options and arguments", async () => {

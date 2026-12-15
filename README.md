@@ -114,7 +114,7 @@ client.subscribe(({ notifications, unreadCount, status }) => {
 client.onNotification((n) => showToast(n.title ?? n.type));
 ```
 
-The client loads the newest page on every (re)connect, keeps the list newest first without duplicates, and follows read changes from the user's other tabs. Its state:
+The client loads the newest page on every (re)connect, keeps the list newest first without duplicates, and follows read changes from the user's other tabs, and deletions by `deleteAll` on the server. Its state:
 
 | Field           | Description |
 | :-------------- | :---------- |
@@ -122,10 +122,10 @@ The client loads the newest page on every (re)connect, keeps the list newest fir
 | `unreadCount`   | Unread notifications, including ones not loaded yet |
 | `status`        | `"connecting"`, `"connected"`, `"disconnected"`, `"unauthorized"` or `"error"`. After a `"server-error"` refusal (see `AuthUnavailableError`), the client reconnects by itself after 1, 2, 4… seconds, up to 30 |
 | `hasMore`       | Whether `loadMore()` can load older notifications |
-| `loading`       | Whether a page is loading |
+| `loading`       | Whether a page is loading (`refresh()`, `loadMore()` or a reconnect), until every page request has answered |
 | `error`         | The last request error (`"timeout"`, `"offline"`, `"server-error"`…), or `null` |
 
-And its actions: `markRead(id | ids)`, `markAllRead()`, `loadMore()`, `refresh()` and `destroy()`. `markRead` and `markAllRead` update the state at once, then take the server's count; if the server refuses, the client reloads what the server has.
+And its actions: `markRead(id | ids)`, `markAllRead()`, `loadMore()`, `refresh()` and `destroy()`. `markRead` and `markAllRead` update the state at once, then take the server's count; if the server refuses, the client reloads what the server has. `markRead` also accepts ids that aren't loaded: they're marked on the server, and the count updates when it answers. Calling `loadMore()` again while a page is loading returns the same promise instead of loading that page twice; during a `refresh()` it waits for the refresh first.
 
 ## React
 
@@ -234,14 +234,33 @@ Other thrown errors, such as `jwt.verify()` rejecting an expired token, still me
 | Method | Description |
 | :----- | :---------- |
 | `notify(userId, { type, title?, body?, data? })` | Saves and sends a notification. Returns it |
-| `notifyMany(userIds, input)` | The same notification to several users, each with their own copy |
+| `notifyMany(userIds, input)` | The same notification to several users, each with their own copy. Returns the copies; if some users fail, throws a `NotifyManyError` (see below) |
 | `list(userId, { limit?, before?, unreadOnly? })` | A page, newest first: `{ notifications, hasMore }` |
 | `unreadCount(userId)` | How many are unread |
 | `markRead(userId, ids \| "all")` | Marks read and updates all the user's tabs. Returns `{ unreadCount }` |
-
-`notify` and `markRead` for the same user run one after the other on each server, so every tab gets their updates in an order that matches the database.
-| `deleteAll(userId)` | Deletes all of a user's notifications, e.g. when the account is deleted |
+| `deleteAll(userId)` | Deletes all of a user's notifications, e.g. when the account is deleted, and empties the list in all the user's tabs |
 | `isOnline(userId)` | Whether the user has a connected tab or device, on any server |
+
+`notify`, `markRead` and `deleteAll` for the same user run one after the other on each server, so every tab gets their updates in an order that matches the database.
+
+#### When `notifyMany` fails for some users
+
+`notifyMany` doesn't stop at the first failure: everyone it can notify is notified. If some fail (for example, the database refused one insert), it throws a `NotifyManyError`, an `AggregateError` with the copies that were sent in `notifications` and the users that failed in `failures`, so you can retry just those:
+
+```ts
+import { NotifyManyError } from "realtime-notify-kit";
+
+const input = { type: "maintenance", title: "Down for maintenance at 22:00" };
+try {
+  await notifier.notifyMany(userIds, input);
+} catch (error) {
+  if (!(error instanceof NotifyManyError)) throw error;
+  console.warn(error.message); // "… notifyMany failed for 2 of 50 users."
+  await notifier.notifyMany(error.failures.map((f) => f.userId), input); // f.error says why
+}
+```
+
+An empty user id or an input without `type` throws a `TypeError` before anyone is notified.
 
 ### `new NotificationClient(socket, options?)`
 
@@ -268,6 +287,7 @@ Not using JavaScript on the client, such as a native mobile app? These are the S
 | :---- | :-------- | :------ |
 | `notification` | server → client | `{ notification, unreadCount }` |
 | `notifications:read` | server → client | `{ ids: string[] \| "all", readAt, unreadCount }` |
+| `notifications:deleted` | server → client | `{ ids: "all", unreadCount: 0 }`: the user's notifications were deleted (`deleteAll`); empty the list |
 | `notifications:list` | client → server, with ack | `{ limit?, before?, unreadOnly? }` → `{ ok, notifications, hasMore, unreadCount }` |
 | `notifications:mark-read` | client → server, with ack | `{ ids }` or `{ all: true }` → `{ ok, unreadCount }` |
 
