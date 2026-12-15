@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- After a reconnect, notifications could go missing for good: when more arrived while offline than fit in one page, the ones between the new page and the older loaded ones were never loaded, and `hasMore` turned false. The client now drops the older ones in that case, so `loadMore()` loads everything in order.
+- A `notify` and a `markRead` for the same user at the same moment could leave tabs showing a notification as unread, with the wrong badge count, although it was read. Changes for one user now run one after the other on each server.
+- An error thrown by `authenticate` was silently swallowed. It now goes to `onError`.
+- `MongoStore.ensureIndexes` failed with IndexOptionsConflict once `expireAfterDays` changed. It now replaces the TTL index. It also refuses an `expireAfterDays` that isn't a positive number.
+- A notification's `createdAt` could differ slightly from the time in its id.
+- An `onError` that throws no longer breaks the request being answered.
+
+### Added
+
+- `AuthUnavailableError`: throw it from `authenticate` when the user can't be checked right now (for example, the database is down). The socket is refused with `"server-error"` instead of `"unauthorized"`, and `NotificationClient` reconnects by itself after 1, 2, 4… seconds (at most 30) instead of asking the user to sign in.
+- `MongoCollectionLike` has an optional `dropIndex`, used to replace the TTL index.
+
 ## [0.1.1] - 2026-12-11
 
 ### Fixed

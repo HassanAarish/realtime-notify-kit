@@ -120,7 +120,7 @@ The client loads the newest page on every (re)connect, keeps the list newest fir
 | :-------------- | :---------- |
 | `notifications` | Loaded notifications, newest first |
 | `unreadCount`   | Unread notifications, including ones not loaded yet |
-| `status`        | `"connecting"`, `"connected"`, `"disconnected"`, `"unauthorized"` or `"error"` |
+| `status`        | `"connecting"`, `"connected"`, `"disconnected"`, `"unauthorized"` or `"error"`. After a `"server-error"` refusal (see `AuthUnavailableError`), the client reconnects by itself after 1, 2, 4… seconds, up to 30 |
 | `hasMore`       | Whether `loadMore()` can load older notifications |
 | `loading`       | Whether a page is loading |
 | `error`         | The last request error (`"timeout"`, `"offline"`, `"server-error"`…), or `null` |
@@ -186,7 +186,7 @@ const store = new MongoStore(db.collection("notifications"));
 await store.ensureIndexes({ expireAfterDays: 90 }); // once at startup; safe to repeat
 ```
 
-Works with the official `mongodb` driver and with Mongoose (`mongoose.connection.collection("notifications")`). `ensureIndexes` creates the indexes the queries need, and with `expireAfterDays`, a TTL index that deletes old notifications automatically.
+Works with the official `mongodb` driver and with Mongoose (`mongoose.connection.collection("notifications")`). `ensureIndexes` creates the indexes the queries need, and with `expireAfterDays`, a TTL index that deletes old notifications automatically. Changing `expireAfterDays` later replaces that index on the next start.
 
 ### Your own database
 
@@ -204,10 +204,30 @@ Implement `NotificationStore`: `add`, `list` (newest first, with `limit`, `befor
 | :-------------- | :----------------- | :---------- |
 | `io`            | **Required**       | Your Socket.IO `Server` |
 | `store`         | **Required**       | `MongoStore`, your own, or `MemoryStore` for tests |
-| `authenticate`  | **Required**       | `(socket) => userId \| null`, sync or async. `null`, an empty value or a thrown error refuses the socket |
+| `authenticate`  | **Required**       | `(socket) => userId \| null`, sync or async. `null`, an empty value or a thrown error refuses the socket as `"unauthorized"`. Throw an `AuthUnavailableError` when the user can't be checked right now (see below) |
 | `namespace`     | `"/notifications"` | The Socket.IO namespace to use |
 | `maxPageSize`   | `100`              | Largest page a client can ask for |
-| `onError`       | -                  | Called when a socket request fails, e.g. the database is down |
+| `onError`       | -                  | Called when a socket request fails, e.g. the database is down, and with any error thrown by `authenticate` |
+
+#### When checking the user fails for a moment
+
+If `authenticate` can't reach your database or token service, the user isn't necessarily signed out. Throw an `AuthUnavailableError`: the socket is refused with `"server-error"` instead of `"unauthorized"`, the error goes to `onError`, and `NotificationClient` reconnects on its own after 1, 2, 4… seconds (at most 30) instead of asking the user to sign in again.
+
+```ts
+import { AuthUnavailableError } from "realtime-notify-kit";
+
+authenticate: async (socket) => {
+  let session;
+  try {
+    session = await sessions.find(socket.handshake.auth.token);
+  } catch (error) {
+    throw new AuthUnavailableError("session store unreachable", { cause: error });
+  }
+  return session?.userId ?? null; // not signed in: "unauthorized"
+},
+```
+
+Other thrown errors, such as `jwt.verify()` rejecting an expired token, still mean `"unauthorized"`.
 
 ### `Notifier` methods
 
@@ -218,6 +238,8 @@ Implement `NotificationStore`: `add`, `list` (newest first, with `limit`, `befor
 | `list(userId, { limit?, before?, unreadOnly? })` | A page, newest first: `{ notifications, hasMore }` |
 | `unreadCount(userId)` | How many are unread |
 | `markRead(userId, ids \| "all")` | Marks read and updates all the user's tabs. Returns `{ unreadCount }` |
+
+`notify` and `markRead` for the same user run one after the other on each server, so every tab gets their updates in an order that matches the database.
 | `deleteAll(userId)` | Deletes all of a user's notifications, e.g. when the account is deleted |
 | `isOnline(userId)` | Whether the user has a connected tab or device, on any server |
 
@@ -230,7 +252,7 @@ Implement `NotificationStore`: `add`, `list` (newest first, with `limit`, `befor
 
 ## Security notes
 
-- **Authenticate every socket.** `authenticate` runs before the socket joins anything; return `null` for anyone you don't recognise. The client sees only `"unauthorized"`, never your error details.
+- **Authenticate every socket.** `authenticate` runs before the socket joins anything; return `null` for anyone you don't recognise. The client sees only `"unauthorized"` (or `"server-error"` for an `AuthUnavailableError`), never your error details.
 - **Users only reach their own notifications.** The user id comes from `authenticate`, never from what the browser sends, so a user can't list or mark another user's notifications.
 - **Don't put secrets in notifications.** They're stored, and shown in the browser.
 - **Send tokens in `auth`, not in the URL,** as in the examples, so they don't end up in server logs.

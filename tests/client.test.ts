@@ -127,6 +127,74 @@ describe("NotificationClient", () => {
     expect(client.getState().hasMore).toBe(true);
   });
 
+  /** A fake server holding `all` (newest first), answering pages of `before`/`limit` like the Notifier. */
+  function pagingServer(socket: FakeSocket, all: { current: ReturnType<typeof notifications> }) {
+    socket.respond = (_event, payload) => {
+      const { before, limit } = payload as { before?: string; limit: number };
+      const older = before ? all.current.filter((n) => n.id < before) : all.current;
+      return { ok: true, notifications: older.slice(0, limit), hasMore: older.length > limit, unreadCount: all.current.length };
+    };
+  }
+
+  test("a reconnect after more notifications than one page leaves no gap", async () => {
+    const socket = new FakeSocket();
+    const all = { current: notifications(30) };
+    pagingServer(socket, all);
+    const { client } = makeClient(socket, { pageSize: 10 });
+    await flush();
+    await client.loadMore();
+    expect(client.getState().notifications).toHaveLength(20); // ids 29 … 10
+
+    socket.serverEmit("disconnect");
+    all.current = notifications(45); // 15 more arrive while offline: ids 44 … 30
+    socket.serverEmit("connect");
+    await flush();
+    // The newest page is 44 … 35; 34 … 30 aren't known yet, so the older ones are dropped.
+    expect(client.getState().notifications.map((n) => n.type)).toEqual(notifications(10, 35).map((n) => n.type));
+    expect(client.getState().hasMore).toBe(true);
+
+    while (client.getState().hasMore) await client.loadMore();
+    expect(client.getState().notifications.map((n) => n.type)).toEqual(all.current.map((n) => n.type));
+  });
+
+  test("a reconnect whose page reaches what was shown keeps the older pages", async () => {
+    const socket = new FakeSocket();
+    const all = { current: notifications(30) };
+    pagingServer(socket, all);
+    const { client } = makeClient(socket, { pageSize: 10 });
+    await flush();
+    await client.loadMore();
+
+    socket.serverEmit("disconnect");
+    all.current = notifications(35); // 5 more: the newest page (34 … 25) overlaps what's shown
+    socket.serverEmit("connect");
+    await flush();
+    expect(client.getState().notifications.map((n) => n.type)).toEqual(notifications(25, 10).map((n) => n.type));
+    expect(client.getState().hasMore).toBe(true);
+  });
+
+  test("a notification that arrives live during the reconnect page isn't dropped by the gap check", async () => {
+    const socket = new FakeSocket();
+    const all = { current: notifications(10) };
+    pagingServer(socket, all);
+    const { client } = makeClient(socket, { pageSize: 5 });
+    await flush();
+
+    socket.serverEmit("disconnect");
+    all.current = notifications(30); // 20 more while offline
+    let answer!: (value: unknown) => void;
+    const respond = socket.respond;
+    socket.respond = (event, payload) => new Promise((resolve) => (answer = () => resolve(respond(event, payload))));
+    socket.serverEmit("connect");
+    const live = notifications(1, 30)[0]!;
+    socket.serverEmit("notification", { notification: live, unreadCount: 31 });
+    answer(undefined);
+    await flush();
+    expect(client.getState().notifications[0]).toEqual(live);
+    expect(client.getState().notifications.map((n) => n.type)).toEqual([live, ...notifications(5, 25)].map((n) => n.type));
+    expect(client.getState().hasMore).toBe(true);
+  });
+
   test("a page answer that arrives after a newer notification doesn't undo it", async () => {
     // The server read the page and count (0), then a notification was sent, then the page answer arrived.
     const socket = new FakeSocket();
@@ -206,6 +274,62 @@ describe("NotificationClient", () => {
     expect(client.getState().status).toBe("unauthorized");
     socket.serverEmit("connect_error", new Error("xhr poll error"));
     expect(client.getState().status).toBe("error");
+  });
+
+  test("a server-error refusal reconnects after 1, 2, 4 … seconds; unauthorized doesn't", () => {
+    vi.useFakeTimers();
+    try {
+      const socket = new FakeSocket();
+      socket.connected = false;
+      socket.active = false; // Socket.IO won't retry a connection the server refused
+      const { client } = makeClient(socket);
+
+      socket.serverEmit("connect_error", new Error("server-error"));
+      expect(client.getState().status).toBe("error");
+      vi.advanceTimersByTime(999);
+      expect(socket.connects).toBe(0);
+      vi.advanceTimersByTime(1);
+      expect(socket.connects).toBe(1);
+
+      socket.serverEmit("connect_error", new Error("server-error"));
+      vi.advanceTimersByTime(1999);
+      expect(socket.connects).toBe(1);
+      vi.advanceTimersByTime(1);
+      expect(socket.connects).toBe(2);
+
+      // Connected again: the backoff starts over.
+      socket.serverEmit("connect");
+      socket.serverEmit("connect_error", new Error("server-error"));
+      vi.advanceTimersByTime(1000);
+      expect(socket.connects).toBe(3);
+
+      socket.serverEmit("connect_error", new Error("unauthorized"));
+      vi.advanceTimersByTime(60_000);
+      expect(socket.connects).toBe(3);
+      expect(client.getState().status).toBe("unauthorized");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("no extra reconnect when Socket.IO is reconnecting itself, or after destroy", () => {
+    vi.useFakeTimers();
+    try {
+      const socket = new FakeSocket();
+      socket.connected = false;
+      const { client } = makeClient(socket);
+      socket.serverEmit("connect_error", new Error("server-error")); // active: Socket.IO retries
+      vi.advanceTimersByTime(60_000);
+      expect(socket.connects).toBe(0);
+
+      socket.active = false;
+      socket.serverEmit("connect_error", new Error("server-error"));
+      client.destroy();
+      vi.advanceTimersByTime(60_000);
+      expect(socket.connects).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test("unsubscribing and destroy stop all updates and socket listeners", async () => {

@@ -33,6 +33,11 @@ export interface NotificationClientOptions {
   timeoutMs?: number;
 }
 
+/** The Notifier's refusal when checking the user failed, rather than the user not being signed in. */
+const SERVER_ERROR = "server-error";
+const RETRY_BASE_MS = 1000;
+const RETRY_MAX_MS = 30_000;
+
 /**
  * Newest first, without duplicates. For the same id, `incoming` wins, unless `keepExisting`:
  * then incoming only adds notifications that weren't there.
@@ -75,6 +80,9 @@ export class NotificationClient<Data = unknown> {
    * and read states are older than what the client already shows.
    */
   #liveUpdates = 0;
+  /** Reconnect attempts after the server refused the connection, for the backoff. */
+  #retries = 0;
+  #retryTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(socket: Socket, options: NotificationClientOptions = {}) {
     if (!socket) throw new TypeError("realtime-notify-kit: NotificationClient needs a socket.io-client socket.");
@@ -92,12 +100,18 @@ export class NotificationClient<Data = unknown> {
 
     this.#socketHandlers = [
       ["connect", () => {
+        this.#retries = 0;
         this.#update({ status: "connected", error: null });
         void this.refresh();
       }],
       ["disconnect", () => this.#update({ status: "disconnected" })],
       ["connect_error", (error: Error) => {
-        this.#update({ status: error?.message === "unauthorized" ? "unauthorized" : "error" });
+        const unauthorized = error?.message === "unauthorized";
+        this.#update({ status: unauthorized ? "unauthorized" : "error" });
+        // The Notifier refused the connection because checking the user failed for a moment
+        // (e.g. its database was down). Socket.IO doesn't reconnect after a refusal by the
+        // server (`active` is false), so try again later.
+        if (error?.message === SERVER_ERROR && !this.#socket.active) this.#retryLater();
       }],
       [EVENTS.notification, (event: NotificationEvent<Data>) => {
         this.#liveUpdates++;
@@ -134,16 +148,25 @@ export class NotificationClient<Data = unknown> {
 
   /** Loads the newest page again and merges it in. Runs automatically on every (re)connect. */
   refresh = async (): Promise<void> => {
+    // The newest notification already shown. Live ones that arrive during the request are newer.
+    const newestKnown = this.#state.notifications[0]?.id;
     const response = await this.#list({ limit: this.#pageSize });
     if (!response) return;
     const { stale } = response;
-    const notifications = merge(this.#state.notifications, response.notifications, stale);
+    const oldestInPage = response.notifications.at(-1)?.id;
+    // More notifications arrived while offline than fit in one page: the page doesn't reach
+    // back to what was shown, and the ones in between are unknown. Drop the older ones, so
+    // loadMore() continues right after this page and nothing is skipped.
+    const gap =
+      response.hasMore && newestKnown !== undefined && oldestInPage !== undefined && newestKnown < oldestInPage;
+    const kept = gap ? this.#state.notifications.filter((n) => n.id >= oldestInPage) : this.#state.notifications;
+    const notifications = merge(kept, response.notifications, stale);
     // Older pages loaded before a reconnect are kept, so their "has more" still applies.
     const keptOlder = notifications.length > response.notifications.length;
     this.#update({
       notifications,
       unreadCount: stale ? this.#state.unreadCount : response.unreadCount,
-      hasMore: keptOlder ? this.#state.hasMore : response.hasMore,
+      hasMore: gap || (keptOlder ? this.#state.hasMore : response.hasMore),
     });
   };
 
@@ -178,6 +201,7 @@ export class NotificationClient<Data = unknown> {
 
   /** Stops listening to the socket. Doesn't disconnect it: you created it, so you close it. */
   destroy = (): void => {
+    clearTimeout(this.#retryTimer);
     for (const [event, handler] of this.#socketHandlers) this.#socket.off(event, handler as never);
     this.#listeners.clear();
     this.#notificationListeners.clear();
@@ -219,6 +243,16 @@ export class NotificationClient<Data = unknown> {
         resolve(error ? { ok: false, error: "timeout" } : response);
       });
     });
+  }
+
+  /** Reconnects after 1, 2, 4… seconds, at most 30 seconds apart. */
+  #retryLater(): void {
+    clearTimeout(this.#retryTimer);
+    const delay = Math.min(RETRY_BASE_MS * 2 ** this.#retries, RETRY_MAX_MS);
+    this.#retries++;
+    this.#retryTimer = setTimeout(() => {
+      if (!this.#socket.connected && !this.#socket.active) this.#socket.connect();
+    }, delay);
   }
 
   #applyRead(ids: readonly string[] | "all", readAt: string, unreadCount: number): void {

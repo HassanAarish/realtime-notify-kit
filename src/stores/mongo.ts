@@ -17,7 +17,17 @@ export interface MongoCollectionLike {
   countDocuments(filter: any, ...rest: any[]): Promise<number>;
   deleteMany(filter: any, ...rest: any[]): Promise<unknown>;
   createIndex(spec: any, options?: any): Promise<unknown>;
+  /** Optional: lets `ensureIndexes` replace the TTL index when `expireAfterDays` changes. */
+  dropIndex?(name: string, ...rest: any[]): Promise<unknown>;
 }
+
+/** MongoDB's IndexOptionsConflict: an index on the same keys exists with other options. */
+const INDEX_OPTIONS_CONFLICT = 85;
+/** The name MongoDB gives the `{ createdAt: 1 }` index. */
+const TTL_INDEX_NAME = "createdAt_1";
+
+const isIndexOptionsConflict = (error: unknown): boolean =>
+  typeof error === "object" && error !== null && (error as { code?: unknown }).code === INDEX_OPTIONS_CONFLICT;
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
 /** How a notification is stored: the id as `_id`, and times as dates (for the TTL index). */
@@ -61,15 +71,32 @@ export class MongoStore implements NotificationStore {
   /**
    * Creates the indexes the queries need. Safe to call on every start. With
    * `expireAfterDays`, MongoDB also deletes notifications older than that automatically.
+   * Changing `expireAfterDays` later replaces the old expiry index.
    */
   async ensureIndexes(options: { expireAfterDays?: number } = {}): Promise<void> {
+    const { expireAfterDays } = options;
+    if (expireAfterDays !== undefined && !(Number.isFinite(expireAfterDays) && expireAfterDays > 0)) {
+      throw new TypeError("realtime-notify-kit: expireAfterDays must be a number of days greater than 0.");
+    }
     await this.#collection.createIndex({ userId: 1, _id: -1 });
     await this.#collection.createIndex({ userId: 1, readAt: 1 });
-    if (options.expireAfterDays !== undefined) {
-      await this.#collection.createIndex(
-        { createdAt: 1 },
-        { expireAfterSeconds: Math.round(options.expireAfterDays * 24 * 60 * 60) },
-      );
+    if (expireAfterDays === undefined) return;
+
+    const ttl = { expireAfterSeconds: Math.round(expireAfterDays * 24 * 60 * 60) };
+    try {
+      await this.#collection.createIndex({ createdAt: 1 }, ttl);
+    } catch (error) {
+      // The index exists with another expiry, from an earlier expireAfterDays: replace it.
+      if (!isIndexOptionsConflict(error)) throw error;
+      if (typeof this.#collection.dropIndex !== "function") {
+        throw new Error(
+          `realtime-notify-kit: the "${TTL_INDEX_NAME}" index already exists with a different expiry. ` +
+            `Drop it (db.collection.dropIndex("${TTL_INDEX_NAME}")) and start again.`,
+          { cause: error },
+        );
+      }
+      await this.#collection.dropIndex(TTL_INDEX_NAME);
+      await this.#collection.createIndex({ createdAt: 1 }, ttl);
     }
   }
 
