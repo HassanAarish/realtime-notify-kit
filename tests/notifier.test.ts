@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { EVENTS, MemoryStore, Notifier, type ListResponse, type MarkReadResponse, type NotificationStore } from "../src/index.js";
-import { startServer, waitFor, sleep } from "./helpers.js";
+import {
+  AuthUnavailableError,
+  EVENTS,
+  MemoryStore,
+  Notifier,
+  type ListResponse,
+  type MarkReadResponse,
+  type NotificationStore,
+} from "../src/index.js";
+import { TOKENS, startServer, waitFor, sleep } from "./helpers.js";
 
 type TestServer = Awaited<ReturnType<typeof startServer>>;
 let server: TestServer;
@@ -30,7 +38,9 @@ describe("connecting", () => {
   });
 
   test("an authenticate function that throws refuses the socket, without leaking the error", async () => {
+    const onError = vi.fn();
     server = await startServer({
+      onError,
       authenticate: () => {
         throw new Error("jwt malformed: secret details");
       },
@@ -38,6 +48,43 @@ describe("connecting", () => {
     const socket = server.socket("token-alice");
     const error = await new Promise<Error>((resolve) => socket.on("connect_error", resolve));
     expect(error.message).toBe("unauthorized");
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: "jwt malformed: secret details" }));
+  });
+
+  test("AuthUnavailableError refuses with server-error, so the client retries instead of asking to sign in", async () => {
+    const onError = vi.fn();
+    let down = true;
+    server = await startServer({
+      onError,
+      authenticate: async (socket) => {
+        if (down) throw new AuthUnavailableError("session store unreachable");
+        return TOKENS[socket.handshake.auth.token as string] ?? null;
+      },
+    });
+    const raw = server.socket("token-alice");
+    const error = await new Promise<Error>((resolve) => raw.on("connect_error", resolve));
+    expect(error.message).toBe("server-error");
+    expect(onError).toHaveBeenCalledWith(expect.any(AuthUnavailableError));
+
+    // NotificationClient shows "error", then reconnects by itself (after 1 s) once the store is back.
+    const client = server.client("token-alice");
+    await waitFor(() => expect(client.getState().status).toBe("error"));
+    down = false;
+    await waitFor(() => expect(client.getState().status).toBe("connected"), 3000);
+  });
+
+  test("an onError that throws doesn't stop the refusal", async () => {
+    server = await startServer({
+      onError: () => {
+        throw new Error("logging failed");
+      },
+      authenticate: () => {
+        throw new AuthUnavailableError();
+      },
+    });
+    const socket = server.socket("token-alice");
+    const error = await new Promise<Error>((resolve) => socket.on("connect_error", resolve));
+    expect(error.message).toBe("server-error");
   });
 
   test("notifications use their own namespace, so other socket code isn't affected", async () => {
@@ -159,6 +206,58 @@ describe("read state", () => {
     const later = server.client("token-alice");
     await waitFor(() => later.getState().notifications.length > 0);
     expect(later.getState().unreadCount).toBe(0);
+  });
+
+  test("a notify and a markRead('all') at the same moment leave every tab matching the store", async () => {
+    // The race: notify saves and counts (1 unread), markRead("all") then marks it read and
+    // emits "0 unread", and only then does notify emit its notification as unread.
+    class SlowAfterCount extends MemoryStore {
+      slowNext = false;
+      override async unreadCount(userId: string): Promise<number> {
+        const count = await super.unreadCount(userId);
+        if (this.slowNext) {
+          this.slowNext = false;
+          await sleep(50); // counted, but not yet emitted
+        }
+        return count;
+      }
+    }
+    const store = new SlowAfterCount();
+    server = await startServer({ store });
+    const tab = server.client("token-alice");
+    await waitFor(() => tab.getState().status === "connected");
+    await sleep(20); // let the first page load settle
+
+    store.slowNext = true;
+    const notifying = server.notifier.notify("alice", { type: "a" });
+    const marking = server.notifier.markRead("alice", "all");
+    await Promise.all([notifying, marking]);
+
+    expect(await store.unreadCount("alice")).toBe(0);
+    await waitFor(() => expect(tab.getState().notifications).toHaveLength(1));
+    await sleep(50); // any late event would have arrived by now
+    expect(tab.getState().unreadCount).toBe(0);
+    expect(tab.getState().notifications[0]?.readAt).not.toBeNull();
+  });
+
+  test("one user's failing change doesn't block their next one", async () => {
+    const store = new MemoryStore();
+    server = await startServer({ store });
+    const add = store.add.bind(store);
+    store.add = async () => {
+      throw new Error("insert failed");
+    };
+    await expect(server.notifier.notify("alice", { type: "a" })).rejects.toThrow("insert failed");
+    store.add = add;
+    await server.notifier.notify("alice", { type: "b" });
+    expect(await server.notifier.markRead("alice", "all")).toEqual({ unreadCount: 0 });
+  });
+
+  test("a notification's createdAt is the time in its id", async () => {
+    let now = Date.UTC(2026, 11, 15, 9, 0, 0);
+    server = await startServer({ now: () => now++ });
+    const n = await server.notifier.notify("alice", { type: "a" });
+    expect(n.createdAt).toBe(new Date(Date.UTC(2026, 11, 15, 9, 0, 0)).toISOString());
   });
 
   test("the server can mark read too, and every tab updates", async () => {

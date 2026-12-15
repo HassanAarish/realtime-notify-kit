@@ -36,6 +36,16 @@ describe.skipIf(!MONGO_URL)("MongoDB", () => {
     expect(indexes.find((index) => "createdAt" in index.key)?.expireAfterSeconds).toBe(30 * 24 * 60 * 60);
   });
 
+  test("ensureIndexes with a new expireAfterDays replaces the TTL index instead of failing", async () => {
+    const separate = client.db("realtime_notify_kit_test").collection("notifications_ttl");
+    await new MongoStore(separate).ensureIndexes({ expireAfterDays: 90 });
+    await new MongoStore(separate).ensureIndexes({ expireAfterDays: 7 });
+    await new MongoStore(separate).ensureIndexes({ expireAfterDays: 7 }); // and the same again is fine
+    const ttl = (await separate.indexes()).filter((index) => "createdAt" in index.key);
+    expect(ttl).toHaveLength(1);
+    expect(ttl[0]?.expireAfterSeconds).toBe(7 * 24 * 60 * 60);
+  });
+
   test("end to end: offline delivery and paging through MongoStore", async () => {
     const server = await startServer({ store: new MongoStore(collection()) });
     try {

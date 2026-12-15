@@ -1,5 +1,5 @@
 // Server entry point: import { Notifier, MongoStore } from "realtime-notify-kit"
-export { Notifier, type NotifierOptions } from "./server/notifier.js";
+export { AuthUnavailableError, Notifier, type NotifierOptions } from "./server/notifier.js";
 export { newNotificationId, createIdGenerator } from "./server/ids.js";
 export { MemoryStore } from "./stores/memory.js";
 export { MongoStore, type MongoCollectionLike } from "./stores/mongo.js";

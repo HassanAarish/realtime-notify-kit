@@ -20,19 +20,50 @@ export interface NotifierOptions {
   store: NotificationStore;
   /**
    * Works out which user a connecting socket belongs to, for example by verifying the JWT
-   * in `socket.handshake.auth.token`. Return the user id, or `null` to refuse the connection.
-   * Throwing refuses it too.
+   * in `socket.handshake.auth.token`. Return the user id, or `null` to refuse the connection
+   * (the client shows "unauthorized"). Throwing refuses it as "unauthorized" too, so a
+   * `jwt.verify()` that throws for an expired token works as expected; the error goes to `onError`.
+   *
+   * When checking fails for a moment, for example because your database is down, throw an
+   * `AuthUnavailableError` instead: the connection is refused with "server-error", and
+   * `NotificationClient` tries again later rather than asking the user to sign in.
    */
   authenticate: (socket: Socket) => string | null | undefined | Promise<string | null | undefined>;
   /** The Socket.IO namespace notifications use, so they don't mix with your other events. Default: "/notifications". */
   namespace?: string;
   /** Largest page a client can ask for. Default: 100. */
   maxPageSize?: number;
-  /** Called when handling a socket request fails, e.g. the store is unreachable. */
+  /** Called when handling a socket request or checking a connecting user fails, e.g. the store is unreachable. */
   onError?: (error: unknown) => void;
   /** Current time in milliseconds, for tests. Default: `Date.now`. */
   now?: () => number;
 }
+
+/**
+ * Throw this from `authenticate` when the user can't be checked right now (for example, your
+ * database is down). The connection is refused with "server-error" instead of "unauthorized",
+ * so `NotificationClient` reconnects later instead of asking the user to sign in again.
+ *
+ * ```ts
+ * authenticate: async (socket) => {
+ *   try {
+ *     return (await sessions.find(socket.handshake.auth.token))?.userId ?? null;
+ *   } catch (error) {
+ *     throw new AuthUnavailableError("session store unreachable", { cause: error });
+ *   }
+ * }
+ * ```
+ */
+export class AuthUnavailableError extends Error {
+  constructor(message = "authentication is unavailable", options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "AuthUnavailableError";
+  }
+}
+
+/** By name too, so it works when two copies of this package are installed. */
+const isAuthUnavailable = (error: unknown): boolean =>
+  error instanceof AuthUnavailableError || (error instanceof Error && error.name === "AuthUnavailableError");
 
 const DEFAULT_PAGE_SIZE = 20;
 const MAX_IDS_PER_REQUEST = 500;
@@ -61,6 +92,8 @@ export class Notifier {
   readonly #onError: (error: unknown) => void;
   readonly #now: () => number;
   readonly #newId: (now: number) => string = createIdGenerator();
+  /** The last queued change per user, see #forUser. */
+  readonly #queues = new Map<string, Promise<void>>();
 
   constructor(options: NotifierOptions) {
     if (!options?.io) throw new TypeError("realtime-notify-kit: io is required: your Socket.IO Server.");
@@ -70,20 +103,30 @@ export class Notifier {
     }
     this.#store = options.store;
     this.#maxPageSize = options.maxPageSize ?? 100;
-    this.#onError = options.onError ?? (() => {});
+    const onError = options.onError;
+    this.#onError = (error) => {
+      try {
+        onError?.(error);
+      } catch {
+        // A failing error handler must not break the request that is being answered.
+      }
+    };
     this.#now = options.now ?? Date.now;
     this.#namespace = options.io.of(options.namespace ?? "/notifications");
 
     const authenticate = options.authenticate;
     this.#namespace.use(async (socket, next) => {
+      let userId: string | null | undefined;
       try {
-        const userId = await authenticate(socket);
-        if (typeof userId === "string" && userId !== "") {
-          socket.data.userId = userId;
-          return next();
-        }
-      } catch {
-        // Treated like an unknown user: refuse without revealing why.
+        userId = await authenticate(socket);
+      } catch (error) {
+        // Reported here; the client only learns whether to sign in again or to retry.
+        this.#onError(error);
+        return next(new Error(isAuthUnavailable(error) ? "server-error" : "unauthorized"));
+      }
+      if (typeof userId === "string" && userId !== "") {
+        socket.data.userId = userId;
+        return next();
       }
       next(new Error("unauthorized"));
     });
@@ -100,21 +143,24 @@ export class Notifier {
     if (!input || typeof input.type !== "string" || input.type === "") {
       throw new TypeError('realtime-notify-kit: a notification needs a type, e.g. { type: "order.shipped" }.');
     }
+    const now = this.#now(); // one reading, so the id and createdAt agree
     const notification: Notification<Data> = {
-      id: this.#newId(this.#now()),
+      id: this.#newId(now),
       userId,
       type: input.type,
       ...(input.title !== undefined && { title: input.title }),
       ...(input.body !== undefined && { body: input.body }),
       ...(input.data !== undefined && { data: input.data }),
-      createdAt: new Date(this.#now()).toISOString(),
+      createdAt: new Date(now).toISOString(),
       readAt: null,
     };
-    // Saved first, so a reconnecting client can never miss it.
-    await this.#store.add(notification);
-    const event: NotificationEvent<Data> = { notification, unreadCount: await this.#store.unreadCount(userId) };
-    this.#namespace.to(roomFor(userId)).emit(EVENTS.notification, event);
-    return notification;
+    return this.#forUser(userId, async () => {
+      // Saved first, so a reconnecting client can never miss it.
+      await this.#store.add(notification);
+      const event: NotificationEvent<Data> = { notification, unreadCount: await this.#store.unreadCount(userId) };
+      this.#namespace.to(roomFor(userId)).emit(EVENTS.notification, event);
+      return notification;
+    });
   }
 
   /** Sends the same notification to several users. Each gets their own copy. */
@@ -146,12 +192,14 @@ export class Notifier {
    */
   async markRead(userId: string, ids: readonly string[] | "all"): Promise<{ unreadCount: number }> {
     checkUserId(userId);
-    const readAt = new Date(this.#now()).toISOString();
-    await this.#store.markRead(userId, ids, readAt);
-    const unreadCount = await this.#store.unreadCount(userId);
-    const event: ReadEvent = { ids: ids === "all" ? "all" : [...ids], readAt, unreadCount };
-    this.#namespace.to(roomFor(userId)).emit(EVENTS.read, event);
-    return { unreadCount };
+    return this.#forUser(userId, async () => {
+      const readAt = new Date(this.#now()).toISOString();
+      await this.#store.markRead(userId, ids, readAt);
+      const unreadCount = await this.#store.unreadCount(userId);
+      const event: ReadEvent = { ids: ids === "all" ? "all" : [...ids], readAt, unreadCount };
+      this.#namespace.to(roomFor(userId)).emit(EVENTS.read, event);
+      return { unreadCount };
+    });
   }
 
   /** Deletes all of a user's notifications, for example when their account is deleted. */
@@ -164,6 +212,28 @@ export class Notifier {
   async isOnline(userId: string): Promise<boolean> {
     checkUserId(userId);
     return (await this.#namespace.in(roomFor(userId)).fetchSockets()).length > 0;
+  }
+
+  /**
+   * Runs one change of a user's notifications (notify, markRead) after the previous one
+   * finished. Each change saves, counts, then emits; if two ran at once, a client could get
+   * them out of order, e.g. a notification shown as unread after "all read" already covered it.
+   * Ordering holds per server: changes for one user on two servers at the same moment can
+   * still cross.
+   */
+  #forUser<T>(userId: string, change: () => Promise<T>): Promise<T> {
+    const previous = this.#queues.get(userId) ?? Promise.resolve();
+    const result = previous.then(change, change);
+    const done = result.then(
+      () => {},
+      () => {},
+    );
+    this.#queues.set(userId, done);
+    // Forget the user once nothing is queued, so the map doesn't grow with every user ever seen.
+    void done.then(() => {
+      if (this.#queues.get(userId) === done) this.#queues.delete(userId);
+    });
+    return result;
   }
 
   #onConnection(socket: Socket): void {

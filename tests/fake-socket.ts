@@ -11,7 +11,16 @@ type Responder = (event: string, payload: unknown) => unknown;
  */
 export class FakeSocket {
   connected = true;
+  /** Whether Socket.IO itself would reconnect; false after the server refused the connection. */
+  active = true;
+  /** How many times `connect()` was called. */
+  connects = 0;
   readonly sent: { event: string; payload: unknown }[] = [];
+
+  connect(): this {
+    this.connects++;
+    return this;
+  }
   readonly #handlers = new Map<string, Set<(...args: unknown[]) => void>>();
   respond: Responder = (event) =>
     event === "notifications:list"

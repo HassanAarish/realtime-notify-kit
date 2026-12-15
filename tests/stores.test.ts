@@ -55,4 +55,48 @@ describe("store details", () => {
     await new MongoStore(collection).ensureIndexes({ expireAfterDays: 90 });
     expect(created.at(-1)).toEqual([{ createdAt: 1 }, { expireAfterSeconds: 7_776_000 }]);
   });
+
+  /** A collection whose createdAt index already exists with a 90-day expiry. */
+  function collectionWithTtl(withDropIndex: boolean) {
+    const calls: string[] = [];
+    let ttlSeconds: number | null = 7_776_000;
+    const collection = {
+      createIndex: async (spec: Record<string, number>, options?: { expireAfterSeconds?: number }) => {
+        if (!("createdAt" in spec)) return;
+        if (ttlSeconds !== null && ttlSeconds !== options?.expireAfterSeconds) {
+          throw Object.assign(new Error("An equivalent index already exists with a different name or options"), { code: 85 });
+        }
+        ttlSeconds = options?.expireAfterSeconds ?? null;
+        calls.push(`create ${ttlSeconds}`);
+      },
+      ...(withDropIndex && {
+        dropIndex: async (name: string) => {
+          calls.push(`drop ${name}`);
+          ttlSeconds = null;
+        },
+      }),
+    };
+    return { calls, collection: collection as never, ttl: () => ttlSeconds };
+  }
+
+  test("MongoStore.ensureIndexes replaces the TTL index when expireAfterDays changes", async () => {
+    const { calls, collection, ttl } = collectionWithTtl(true);
+    await new MongoStore(collection).ensureIndexes({ expireAfterDays: 30 });
+    expect(calls).toEqual(["drop createdAt_1", "create 2592000"]);
+    expect(ttl()).toBe(2_592_000);
+  });
+
+  test("MongoStore.ensureIndexes explains a TTL conflict when the collection can't drop indexes", async () => {
+    const { collection } = collectionWithTtl(false);
+    await expect(new MongoStore(collection).ensureIndexes({ expireAfterDays: 30 })).rejects.toThrow(
+      /already exists with a different expiry/,
+    );
+  });
+
+  test("MongoStore.ensureIndexes refuses an expireAfterDays that isn't a positive number", async () => {
+    const collection = { createIndex: async () => {} } as never;
+    for (const expireAfterDays of [0, -1, Number.NaN, Infinity]) {
+      await expect(new MongoStore(collection).ensureIndexes({ expireAfterDays })).rejects.toThrow(/greater than 0/);
+    }
+  });
 });
