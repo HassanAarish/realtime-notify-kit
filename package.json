@@ -109,7 +109,7 @@
     "express": "^5.3.0",
     "jsdom": "^31.0.1",
     "jsonwebtoken": "^9.0.3",
-    "mongodb": "^7.10.0",
+    "mongodb": "^8.0.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "redis": "^6.4.0",
